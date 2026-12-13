@@ -49,7 +49,7 @@ a{color:#234ebe}
 <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></svg>
 <strong>Выберите или перетащите файл</strong><small>До 100 МиБ · загрузка начнётся сразу</small>
 <input type="file" id="pick"></label>
-<p role="status" id="msg">Файлы публичны. Ссылку можно угадать по имени файла.</p>
+<p role="status" id="msg">Файлы публичны. Загрузка с тем же именем заменит прежний файл.</p>
 <section hidden id="result">
 <input readonly aria-label="Прямая ссылка" id="link" onclick="this.select()">
 <button id="copy">Скопировать ссылку</button>
@@ -119,12 +119,10 @@ def upload():
             try:
                 item.save(tmp)
                 tmp.close()
-                # Публикуем только готовый файл, без замены при совпадении имён.
-                os.link(tmp.name, storage_path(name))
+                # Заменяем файл только после успешной записи новой версии.
+                os.replace(tmp.name, storage_path(name))
             finally:
                 Path(tmp.name).unlink(missing_ok=True)
-    except FileExistsError:
-        return {"error": "Это имя уже занято. Переименуйте файл и повторите загрузку."}, 409
     except OSError:
         return {"error": "Не удалось записать файл на диск"}, 507
     path = url_for("download", name=name)
@@ -140,7 +138,11 @@ def storage_path(name):
 def download(name):
     try:
         inline = Path(name).suffix.lower() in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".mp4", ".mp3", ".webm"}
-        response = send_file(storage_path(name), download_name=name, as_attachment=not inline)
+        response = send_file(storage_path(name), download_name=name, as_attachment=not inline,
+                             conditional=False, etag=False)
+        response.headers.pop("Last-Modified", None)
+        response.headers["Cache-Control"] = "no-store"
+        response.make_conditional(request, accept_ranges=True, complete_length=response.content_length)
     except FileNotFoundError:
         abort(404)
     response.headers["X-Content-Type-Options"] = "nosniff"
