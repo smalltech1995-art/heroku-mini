@@ -3,13 +3,13 @@
 Для публикации за HTTPS-прокси задайте UPLOAD_KEY и PUBLIC_URL
 (например https://files.example.org). Запускайте через WSGI-сервер,
 например gunicorn mini_cdn:app. Разрешите в прокси запросы до 101 МиБ.
-Ссылка открыта всем, кто её знает. Для удаления удалите папку uploads/<id>.
+Ссылка открыта всем, кто её знает. Имя файла легко угадать.
 """
 import os
 import secrets
-import shutil
+from hashlib import sha256
 from pathlib import Path
-from uuid import uuid4
+from tempfile import NamedTemporaryFile
 
 from flask import Flask, abort, render_template_string, request, send_file, url_for
 
@@ -49,7 +49,7 @@ a{color:#234ebe}
 <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></svg>
 <strong>Выберите или перетащите файл</strong><small>До 100 МиБ · загрузка начнётся сразу</small>
 <input type="file" id="pick"></label>
-<p role="status" id="msg">Скачать файл сможет любой, у кого есть ссылка.</p>
+<p role="status" id="msg">Файлы публичны. Ссылку можно угадать по имени файла.</p>
 <section hidden id="result">
 <input readonly aria-label="Прямая ссылка" id="link" onclick="this.select()">
 <button id="copy">Скопировать ссылку</button>
@@ -69,7 +69,8 @@ pick.onchange=async()=>{
   const res=await fetch('/upload',{method:'POST',body:data,headers:{'X-Upload-Key':encodeURIComponent(el('key')?.value||'')}});
   const body=await res.json();
   if(!res.ok){msg.textContent=body.error;return}
-  link.value=el('openFile').href=body.url;
+  el('openFile').href=body.url;
+  link.value=body.url.replace(/(?:%[89A-F][0-9A-F])+/gi,part=>decodeURIComponent(part));
   msg.textContent='Готово · '+file.name;
   el('copy').textContent='Скопировать ссылку'; el('result').hidden=false;
  }catch{msg.textContent='Ошибка загрузки. Проверьте соединение и повторите попытку.'}
@@ -106,32 +107,40 @@ def upload():
     if not item or not item.filename:
         return {"error": "Выберите файл"}, 400
     name = item.filename.replace(chr(92), "/").split("/")[-1]
-    name = "".join(c for c in name if c.isprintable()).strip(" .") or "file"
+    if name in ("", ".", "..") or not name.isprintable():
+        return {"error": "Выберите файл с другим именем"}, 400
     item.stream.seek(0, 2)
     if item.stream.tell() > LIMIT:
         abort(413)
     item.stream.seek(0)
-    uid = uuid4()
-    folder = ROOT / uid.hex
-    folder.mkdir(parents=True)
     try:
-        item.save(folder / "data")
-        (folder / "name").write_text(name, encoding="utf-8")
+        ROOT.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=ROOT, delete=False) as tmp:
+            try:
+                item.save(tmp)
+                tmp.close()
+                # Публикуем только готовый файл, без замены при совпадении имён.
+                os.link(tmp.name, storage_path(name))
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+    except FileExistsError:
+        return {"error": "Это имя уже занято. Переименуйте файл и повторите загрузку."}, 409
     except OSError:
-        shutil.rmtree(folder, ignore_errors=True)
         return {"error": "Не удалось записать файл на диск"}, 507
-    path = url_for("download", uid=uid, name=name)
+    path = url_for("download", name=name)
     return {"url": (BASE or request.host_url.rstrip("/")) + path}, 201
 
 
-@app.get("/f/<uuid:uid>/<name>")
-def download(uid, name):
-    folder = ROOT / uid.hex
+def storage_path(name):
+    # Имя из URL никогда не используется напрямую как путь на диске.
+    return ROOT / sha256(name.encode()).hexdigest()
+
+
+@app.get("/<name>")
+def download(name):
     try:
-        if name != (folder / "name").read_text(encoding="utf-8"):
-            abort(404)
         inline = Path(name).suffix.lower() in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".mp4", ".mp3", ".webm"}
-        response = send_file(folder / "data", download_name=name, as_attachment=not inline)
+        response = send_file(storage_path(name), download_name=name, as_attachment=not inline)
     except FileNotFoundError:
         abort(404)
     response.headers["X-Content-Type-Options"] = "nosniff"
